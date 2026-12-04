@@ -1,0 +1,76 @@
+name: Build macOS release binaries (arm64)
+
+# Builds portable qlever-index and qlever-server binaries on an Apple Silicon
+# runner and uploads them as a single tar.gz (binaries at the archive root, no
+# enclosing folder). The third-party libraries are linked statically (see
+# .github/scripts/build-portable-binaries-macos.sh), so the binaries need no
+# Homebrew libraries and run on macOS 11 or newer.
+#
+# A tag-push trigger runs the workflow file as it exists at the tagged commit,
+# so (unlike workflow_dispatch) it does not require this file to live on the
+# fork's default branch. The version is taken from the tag name itself.
+#
+# Usage:  git tag v0.7.0 <commit> && git push origin v0.7.0
+# (The tag must start with "v", see `--match "v*"` in GitVersion.cmake.)
+# Download with:  gh run download -n qlever-macos-arm64
+
+on:
+  push:
+    tags:
+      - "*"
+
+jobs:
+  build:
+    runs-on: macos-26  # Apple Silicon (arm64), macOS Tahoe
+    steps:
+      # fetch-depth: 0 fetches full history and all tags. Required so the
+      # CMake build's `git describe --tags` (GitVersion.cmake) resolves the
+      # tag on the checked-out commit; otherwise the binaries' --version
+      # reports only the short hash instead of the release version.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Verify version matches git describe (fail fast before building)
+        # Runs the exact command GitVersion.cmake bakes into the binaries and
+        # checks it equals the tag name. They differ only if the tag is not
+        # directly on the checked-out commit (git describe would then append
+        # -N-g<hash>); aborting here avoids a slow build with a wrong version.
+        run: |
+          DESCRIBED=$(git describe --tags --match "v*" --always)
+          echo "git describe: $DESCRIBED"
+          echo "tag name:     ${{ github.ref_name }}"
+          if [ "$DESCRIBED" != "${{ github.ref_name }}" ]; then
+            echo "::error::git describe ('$DESCRIBED') does not match the tag ('${{ github.ref_name }}'). The tag must sit directly on the commit being built."
+            exit 1
+          fi
+          # Strip a leading "v" for the archive name (tag v0.5.47 -> file 0.5.47).
+          # The in-binary --version keeps the full tag verbatim via git describe.
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      # Only conan comes from Homebrew. The build script uses it to build the
+      # third-party libraries as static libraries for the deployment target.
+      - name: Install conan
+        run: brew install conan@2
+
+      - name: Print clang version
+        run: clang++ --version
+
+      # The script builds the libraries with conan, configures and builds the
+      # binaries, checks that they link only libraries of macOS, and runs a
+      # smoke test. The stripped binaries end up in build-portable/dist.
+      - name: Build, check, and smoke-test the portable binaries
+        run: .github/scripts/build-portable-binaries-macos.sh
+
+      - name: Package binaries into a flat tar.gz
+        # -C build-portable/dist => archive entries are just "qlever-index" and
+        # "qlever-server", so decompression drops the two stripped binaries
+        # directly with no parent folder.
+        run: tar -czf qlever_${{ env.VERSION }}_macos_arm64.tar.gz -C ${{github.workspace}}/build-portable/dist qlever-index qlever-server
+
+      - name: Upload tar.gz
+        uses: actions/upload-artifact@v4
+        with:
+          name: qlever-macos-arm64
+          path: qlever_${{ env.VERSION }}_macos_arm64.tar.gz
+          if-no-files-found: error
